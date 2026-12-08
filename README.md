@@ -10,7 +10,8 @@ Unlike the software-only VNC plugin in Qt, this plugin uses EGL pbuffer surfaces
 - Full VNC server (RFB protocol 3.3) with keyboard and mouse input
 - Supports Qt Quick, Qt Widgets, and any Qt application using the OpenGL rendering backend
 - Configurable VNC port and physical screen size
-- Screen automatically resizes to match the application window
+- Screen automatically resizes to match the main application window
+- Multiple top-level windows (menus, popups, dialogs) are composited over the main window in stacking order
 - Client-side cursor support
 - Cross-platform: Linux (native EGL) and Windows (EGL via ANGLE)
 

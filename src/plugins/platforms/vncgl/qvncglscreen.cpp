@@ -3,9 +3,12 @@
 
 #include "qvncglscreen.h"
 #include "qvncgl_p.h"
+#include "qvncglwindow.h"
 
 #include <QtCore/QRegularExpression>
 #include <QtCore/QDebug>
+#include <QtGui/QPainter>
+#include <QtGui/QWindow>
 #include <QtGui/QOpenGLContext>
 #include <QtGui/QOpenGLFunctions>
 #include <QtGui/QSurfaceFormat>
@@ -27,16 +30,28 @@ public:
     {
     }
 
+    static QVncGlWindow *windowOf(QPlatformSurface *surface)
+    {
+        if (!surface || surface->surface()->surfaceClass() != QSurface::Window)
+            return nullptr;
+        return static_cast<QVncGlWindow *>(surface);
+    }
+
     EGLSurface eglSurfaceForPlatformSurface(QPlatformSurface *surface) override
     {
-        Q_UNUSED(surface);
+        if (QVncGlWindow *window = windowOf(surface))
+            return window->surface();
         return m_screen->surface();
     }
 
     void swapBuffers(QPlatformSurface *surface) override
     {
-        Q_UNUSED(surface);
-        m_screen->updateFromOpenGL();
+        if (QVncGlWindow *window = windowOf(surface)) {
+            const EGLSurface eglSurface = window->surface();
+            if (eglGetCurrentSurface(EGL_DRAW) != eglSurface)
+                eglMakeCurrent(eglDisplay(), eglSurface, eglSurface, eglContext());
+            window->readBack();
+        }
         QEGLPlatformContext::swapBuffers(surface);
     }
 
@@ -100,28 +115,12 @@ void QVncGlScreen::resize(const QSize &size)
     m_physicalSize = QSizeF(size.width() / 96.0 * 25.4,
                             size.height() / 96.0 * 25.4);
 
-    // Recreate EGL pbuffer surface
-    if (m_surface != EGL_NO_SURFACE) {
-        eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        eglDestroySurface(m_display, m_surface);
-        m_surface = EGL_NO_SURFACE;
-    }
-
-    if (m_display != EGL_NO_DISPLAY && m_config) {
-        const EGLint pbufferAttribs[] = {
-            EGL_WIDTH, size.width(),
-            EGL_HEIGHT, size.height(),
-            EGL_NONE
-        };
-        m_surface = eglCreatePbufferSurface(m_display, m_config, pbufferAttribs);
-        if (m_surface == EGL_NO_SURFACE)
-            qWarning("vncgl: Failed to recreate EGL pbuffer surface for resize");
-    }
-
     resizeFramebuffer();
     delete dirty;
     dirty = new QVncGlDirtyMapOptimized<quint32>(this);
     dirty->reset();
+
+    composite(m_geometry);
 
     if (QScreen *s = screen())
         QWindowSystemInterface::handleScreenGeometryChange(s, m_geometry, m_geometry);
@@ -165,11 +164,9 @@ bool QVncGlScreen::initializeEgl()
         return false;
     }
 
-    const EGLint pbufferAttribs[] = {
-        EGL_WIDTH, m_geometry.width(),
-        EGL_HEIGHT, m_geometry.height(),
-        EGL_NONE
-    };
+    // Windows have pbuffers of their own; this one only serves surfaces
+    // that are not windows.
+    const EGLint pbufferAttribs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
 
     m_surface = eglCreatePbufferSurface(m_display, m_config, pbufferAttribs);
     if (m_surface == EGL_NO_SURFACE) {
@@ -187,7 +184,6 @@ void QVncGlScreen::resizeFramebuffer()
         return;
     m_framebuffer = QImage(size, QImage::Format_ARGB32);
     m_framebuffer.fill(Qt::black);
-    m_readbackBuffer = QImage(size, QImage::Format_RGBA8888);
 }
 
 QPlatformOpenGLContext *QVncGlScreen::createPlatformOpenGLContext(QOpenGLContext *context) const
@@ -200,30 +196,94 @@ QPlatformOpenGLContext *QVncGlScreen::createPlatformOpenGLContext(QOpenGLContext
                               m_display, m_config);
 }
 
-void QVncGlScreen::updateFromOpenGL()
+void QVncGlScreen::addWindow(QVncGlWindow *window)
 {
-    if (m_surface == EGL_NO_SURFACE)
-        return;
+    QMutexLocker lock(&m_mutex);
+    m_windows.append(window);
+}
 
-    const QSize size = m_geometry.size();
-    if (size.isEmpty())
-        return;
-
-    if (m_readbackBuffer.size() != size)
-        m_readbackBuffer = QImage(size, QImage::Format_RGBA8888);
-
-    if (!m_glFunctions) {
-        m_glFunctions = std::make_unique<QOpenGLFunctions>();
-        m_glFunctions->initializeOpenGLFunctions();
+void QVncGlScreen::removeWindow(QVncGlWindow *window)
+{
+    QRect area;
+    {
+        QMutexLocker lock(&m_mutex);
+        m_windows.removeAll(window);
+        if (m_primary == window)
+            m_primary = nullptr;
+        if (window->isShown())
+            area = window->geometry();
     }
+    if (!area.isEmpty())
+        composite(area);
+}
 
-    m_glFunctions->glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    m_glFunctions->glReadPixels(0, 0, size.width(), size.height(), GL_RGBA,
-                                GL_UNSIGNED_BYTE, m_readbackBuffer.bits());
+void QVncGlScreen::raiseWindow(QVncGlWindow *window)
+{
+    QMutexLocker lock(&m_mutex);
+    m_windows.removeAll(window);
+    m_windows.append(window);
+}
 
-    QImage converted = m_readbackBuffer.flipped(Qt::Vertical).convertToFormat(QImage::Format_ARGB32);
-    m_framebuffer = converted;
-    dirtyRegion = QRect(QPoint(0, 0), size);
+void QVncGlScreen::lowerWindow(QVncGlWindow *window)
+{
+    QMutexLocker lock(&m_mutex);
+    m_windows.removeAll(window);
+    m_windows.prepend(window);
+}
+
+QWindow *QVncGlScreen::topWindow() const
+{
+    QMutexLocker lock(&m_mutex);
+    for (auto it = m_windows.crbegin(); it != m_windows.crend(); ++it) {
+        if ((*it)->isShown())
+            return (*it)->window();
+    }
+    return nullptr;
+}
+
+QWindow *QVncGlScreen::topLevelAt(const QPoint &point) const
+{
+    QMutexLocker lock(&m_mutex);
+    for (auto it = m_windows.crbegin(); it != m_windows.crend(); ++it) {
+        if ((*it)->isShown() && (*it)->geometry().contains(point))
+            return (*it)->window();
+    }
+    return nullptr;
+}
+
+void QVncGlScreen::setWindowImage(QVncGlWindow *window, QImage image)
+{
+    QRect area;
+    {
+        QMutexLocker lock(&m_mutex);
+        window->m_image = std::move(image);
+        if (window->isShown())
+            area = window->geometry();
+    }
+    if (!area.isEmpty())
+        composite(area);
+}
+
+void QVncGlScreen::composite(const QRegion &region)
+{
+    QMutexLocker lock(&m_mutex);
+    const QRegion area = region & m_geometry;
+    if (area.isEmpty() || m_framebuffer.isNull())
+        return;
+    {
+        QPainter painter(&m_framebuffer);
+        painter.setClipRegion(area);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(m_geometry, Qt::black);
+        for (QVncGlWindow *window : std::as_const(m_windows)) {
+            if (!window->isShown() || window->m_image.isNull())
+                continue;
+            painter.setCompositionMode(window->isOpaque() ? QPainter::CompositionMode_Source
+                                                          : QPainter::CompositionMode_SourceOver);
+            painter.drawImage(window->geometry().topLeft() - m_geometry.topLeft(), window->m_image);
+        }
+    }
+    dirtyRegion += area;
     if (vncServer)
         vncServer->setDirty();
 }

@@ -10,6 +10,8 @@
 #include <memory>
 #include <QtGui/QImage>
 #include <QtGui/QRegion>
+#include <QtCore/QList>
+#include <QtCore/QRecursiveMutex>
 #include <QtGui/private/qt_egl_p.h>
 
 QT_BEGIN_NAMESPACE
@@ -21,6 +23,7 @@ class QVncGlServer;
 class QVncGlClient;
 class QVncGlClientCursor;
 class QVncGlDirtyMap;
+class QVncGlWindow;
 
 class QVncGlScreen : public QPlatformScreen
 {
@@ -40,8 +43,22 @@ public:
     void clearDirty() { dirtyRegion = QRegion(); }
 
     void resize(const QSize &size);
+
+    // Windows, bottom to top.
+    void addWindow(QVncGlWindow *window);
+    void removeWindow(QVncGlWindow *window);
+    void raiseWindow(QVncGlWindow *window);
+    void lowerWindow(QVncGlWindow *window);
+    QVncGlWindow *primaryWindow() const { return m_primary; }
+    void setPrimaryWindow(QVncGlWindow *window) { m_primary = window; }
+    QWindow *topWindow() const;
+    QWindow *topLevelAt(const QPoint &point) const override;
+    void setWindowImage(QVncGlWindow *window, QImage image);
+    // Redraws the framebuffer inside region from the windows' images.
+    void composite(const QRegion &region);
+    EGLDisplay eglDisplay() const { return m_display; }
+    EGLConfig eglConfig() const { return m_config; }
     QPlatformOpenGLContext *createPlatformOpenGLContext(QOpenGLContext *context) const;
-    void updateFromOpenGL();
     EGLSurface surface() const { return m_surface; }
     bool swapBytes() const { return false; }
     void enableClientCursor(QVncGlClient *client);
@@ -68,9 +85,10 @@ private:
     EGLDisplay m_display = EGL_NO_DISPLAY;
     EGLSurface m_surface = EGL_NO_SURFACE;
     EGLConfig m_config = nullptr;
-    mutable std::unique_ptr<QOpenGLFunctions> m_glFunctions;
     QImage m_framebuffer;
-    QImage m_readbackBuffer;
+    QList<QVncGlWindow *> m_windows;
+    QVncGlWindow *m_primary = nullptr;
+    mutable QRecursiveMutex m_mutex;
 };
 
 QT_END_NAMESPACE
